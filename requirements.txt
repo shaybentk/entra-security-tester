@@ -1,0 +1,58 @@
+# Entra ID Security Tester - Complete Framework Requirements
+
+# === Core Dependencies ===
+
+# Async HTTP client (pinned for Python 3.8 asyncio compatibility)
+httpx==0.27.2
+httpcore[asyncio]==1.0.7
+
+# Additional async support
+anyio>=4.0.0
+
+# JWT handling (Token Analysis module)
+PyJWT[crypto]==2.8.0
+
+# Cryptography for key operations (Token Analysis module)
+cryptography==41.0.7
+
+# HTTP requests for JWKS fetching (Token Validation module)
+requests==2.31.0
+
+# YAML configuration files (CLI module)
+PyYAML>=6.0.1
+
+# === Optional Dependencies ===
+
+# Chrome TLS fingerprint impersonation (bypasses Cloudflare bot detection)
+curl_cffi>=0.9.0
+
+# For better terminal output (CLI module - recommended)
+rich>=13.0.0
+
+# For progress bars
+# tqdm>=4.66.0
+
+# === Browser Automation (for automatic authentication) ===
+# Uncomment if you want interactive browser automation support
+# selenium>=4.15.0
+# playwright>=1.40.0
+
+# === Development Dependencies ===
+
+# Type checking
+# mypy==1.7.1
+# types-requests==2.31.0.10
+
+# Testing
+# pytest==7.4.3
+# pytest-cov==4.1.0
+# pytest-asyncio==0.21.1
+
+# Linting
+# black==23.12.0
+# flake8==6.1.0
+# isort==5.13.2
+
+# Documentation
+# sphinx==7.2.6
+# sphinx-rtd-theme==2.0.0
