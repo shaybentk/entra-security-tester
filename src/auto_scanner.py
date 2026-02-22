@@ -35,6 +35,7 @@ from .flow_security import FlowSecurityTester
 from .idor_tester import IDORTester, IDORSeverity
 from .fuzzing.executor import FuzzingExecutor
 from .fuzzing.payloads import PayloadGenerator
+from .js_analyzer import JSAnalyzer
 
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,7 @@ class AutoScanner:
             http_client=self.http_client,
             interactive=interactive,
         )
+        self.js_analyzer = JSAnalyzer(http_client=self.http_client)
     
     # Default timeout per stage in seconds (5 minutes)
     STAGE_TIMEOUT = 300
@@ -205,6 +207,45 @@ class AutoScanner:
                 session.metadata.total_findings += len(client_side_findings)
                 session.save_metadata()
                 print(f"   🔍 Client-side scan: {len(client_side_findings)} findings")
+
+            # Stage 1.5: JavaScript credential extraction + encryption collapse detection
+            js_result = await self._run_stage_with_timeout(
+                self._stage_js_analysis(url, session, progress),
+                "JS Analysis", 120,
+            ) or {}
+            if js_result.get("findings"):
+                disc_data = session.load_stage_result(ScanStage.DISCOVERY) or {}
+                disc_data["js_analysis"] = js_result
+                session.save_stage_result(ScanStage.DISCOVERY, disc_data)
+                for finding in js_result["findings"]:
+                    sev = finding.get("severity", "info").lower()
+                    if sev == "critical":
+                        session.metadata.critical_findings += 1
+                    elif sev == "high":
+                        session.metadata.high_findings += 1
+                    elif sev == "medium":
+                        session.metadata.medium_findings += 1
+                    elif sev == "low":
+                        session.metadata.low_findings += 1
+                session.metadata.total_findings += len(js_result["findings"])
+                session.save_metadata()
+                print(f"   🔑 JS analysis: {len(js_result['findings'])} findings "
+                      f"({js_result.get('js_files_analyzed', 0)} files, "
+                      f"{js_result.get('encrypted_configs_found', 0)} decrypted configs)")
+            # If JS analysis extracted Azure AD credentials, inject them into the authenticator
+            if js_result.get("extracted_credentials"):
+                creds = js_result["extracted_credentials"]
+                existing = self.authenticator.credentials or AuthCredentials()
+                self.authenticator.credentials = AuthCredentials(
+                    client_id=creds.get("client_id") or existing.client_id,
+                    client_secret=creds.get("client_secret") or existing.client_secret,
+                    tenant_id=creds.get("tenant_id") or existing.tenant_id,
+                    username=existing.username,
+                    password=existing.password,
+                    scope=existing.scope,
+                )
+                logger.info("JS analysis extracted Azure AD credentials — authenticator updated")
+                print("   ✅ Azure AD client_secret extracted from JS — injecting into auth stage")
 
             # Stage 2: Authentication (always attempted — fails gracefully if no endpoints)
             auth_result = None
@@ -538,6 +579,66 @@ class AutoScanner:
             logger.error(f"Discovery stage failed: {e}")
             raise
 
+    async def _stage_js_analysis(
+        self,
+        url: str,
+        session: ScanSession,
+        progress: ProgressTracker,
+    ) -> Dict[str, Any]:
+        """
+        Stage 1.5 — Client-Side Encryption Collapse Analysis.
+
+        Downloads JS bundles and hunts for:
+          - atob() passphrases + CryptoJS.AES.decrypt() encrypted configs
+          - Hardcoded Azure AD client_secret / HMAC keys / RSA keys / Direct Line tokens
+          - Hybrid RSA-OAEP + AES-CBC encryption schemes (forgeable requests)
+
+        On success, injects extracted Azure AD credentials into the authenticator
+        so Stage 2 (Authentication) can use client_credentials automatically.
+        """
+        progress.update_stage(ScanStage.DISCOVERY, 0.55, "Analysing JavaScript bundles...")
+        try:
+            result = await self.js_analyzer.analyze(url)
+
+            output: Dict[str, Any] = {
+                "js_files_analyzed":        result.js_files_analyzed,
+                "encrypted_configs_found":  len(result.encrypted_configs),
+                "secrets_found":            len(result.secrets),
+                "encryption_schemes_found": len(result.encryption_schemes),
+                "findings":                 result.findings,
+                "azure_tokens": [
+                    {
+                        "success":               t.success,
+                        "client_id":             t.client_id,
+                        "tenant_id":             t.tenant_id,
+                        "token_endpoint":        t.token_endpoint,
+                        "roles":                 t.roles,
+                        "scopes":                t.scopes,
+                        "expires_in":            t.expires_in,
+                        "error":                 t.error,
+                    }
+                    for t in result.azure_tokens
+                ],
+            }
+
+            if result.extracted_client_id or result.extracted_client_secret:
+                output["extracted_credentials"] = {
+                    "client_id":     result.extracted_client_id,
+                    "client_secret": result.extracted_client_secret,
+                    "tenant_id":     result.extracted_tenant_id,
+                }
+
+            progress.update_stage(
+                ScanStage.DISCOVERY, 0.95,
+                f"JS analysis done: {len(result.findings)} findings, "
+                f"{result.js_files_analyzed} files",
+            )
+            return output
+
+        except Exception as exc:
+            logger.error(f"_stage_js_analysis failed: {exc}")
+            return {}
+
     async def _scan_client_side_security(
         self,
         url: str,
@@ -763,9 +864,16 @@ class AutoScanner:
                 # Sentences (i18n strings have spaces and common words)
                 if " " in v and len(v.split()) >= 3:
                     return True
-                # Very common JS placeholder values
+                # Very common JS placeholder values and UI strings
                 if vl in ("password", "undefined", "null", "true", "false",
-                          "required", "optional", "hidden", "text"):
+                          "required", "optional", "hidden", "text",
+                          "forgotpassword", "forgot_password", "resetpassword",
+                          "reset_password", "changepassword", "change_password",
+                          "newpassword", "new_password", "oldpassword", "old_password",
+                          "confirmpassword", "confirm_password", "showpassword",
+                          "enterpassword", "enter_password", "setpassword",
+                          "passwordexpired", "password_expired", "passwordreset",
+                          "updatepassword", "passwordchanged", "passwordwarning"):
                     return True
                 # CamelCase JS identifiers (method/function names like acquireTokenByRefreshToken)
                 if re.match(r'^[a-zA-Z][a-zA-Z0-9]*$', v) and any(
@@ -1699,6 +1807,8 @@ document.getElementById("btnFetch").addEventListener("click", function() {{
         forged_query = urlencode({k: v[0] for k, v in params.items()}, quote_via=lambda s, *a, **kw: s)
         forged_url = urlunparse(parsed._replace(query=forged_query))
         safe_forged = escape(forged_url, quote=True)
+        # JS-safe version: no HTML escaping, just escape backslashes and quotes for JS string
+        js_forged = forged_url.replace("\\", "\\\\").replace('"', '\\"')
 
         # For form_post: build a fake callback form that simulates the attacker's
         # pre-obtained authorization code being sent to the victim
@@ -1871,14 +1981,14 @@ document.getElementById("btnFetch").addEventListener("click", function() {{
 document.getElementById("btnForgedAuth").addEventListener("click", function() {{
   alert(
     "OAUTH CSRF — FORGED AUTHORIZATION REQUEST\\n\\n"
-    + "This opens the Azure AD login page with a FORGED state parameter.\\n\\n"
+    + "This opens the identity provider login page with a FORGED state parameter.\\n\\n"
     + "State value: {safe_state}\\n\\n"
     + "Because the state is predictable, an attacker can craft this exact URL. "
     + "After the victim authenticates, the attacker\\'s pre-obtained auth code can be "
     + "replayed with the same state value.\\n\\n"
     + "Click OK to open the forged authorize URL."
   );
-  window.open("{safe_forged}", "_blank");
+  window.open("{js_forged}", "_blank");
 }});
 
 /* ── Button 2: Simulate attacker callback ── */

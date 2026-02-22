@@ -15,6 +15,9 @@ PyJWT[crypto]==2.8.0
 # Cryptography for key operations (Token Analysis module)
 cryptography==41.0.7
 
+# AES/RSA crypto for JS analyzer (CryptoJS decryption + request forgery)
+pycryptodome>=3.19.0
+
 # HTTP requests for JWKS fetching (Token Validation module)
 requests==2.31.0
 
